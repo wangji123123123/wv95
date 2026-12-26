@@ -1,0 +1,100 @@
+name: Fetch WebView 95 v2
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install browser-TLS client
+        run: pip install -q curl_cffi
+
+      - name: Download APK
+        run: |
+          python3 - <<'PY'
+          import re, time, os, sys
+          from urllib.parse import urljoin, quote
+          from curl_cffi import requests as C
+
+          base = "https://www.apkmirror.com/apk/google-inc/android-system-webview/android-system-webview-95-0-4638-74-release/android-system-webview-95-0-4638-74-10-android-apk-download/"
+
+          def get(url, **kw):
+              try:
+                  r = C.get(url, impersonate="chrome124", timeout=60, **kw)
+                  print("  direct:", r.status_code, len(r.content))
+                  if r.status_code == 200 and len(r.content) > 1000:
+                      return r.text
+              except Exception as e:
+                  print("  direct err:", e)
+              for p in ("https://r.jina.ai/", "https://api.allorigins.win/raw?url="):
+                  u = p + url if p.endswith("/") else p + quote(url, safe="")
+                  try:
+                      r = C.get(u, impersonate="chrome124", timeout=90)
+                      print("  proxy", p[:28], r.status_code, len(r.content))
+                      if r.status_code == 200 and len(r.content) > 1000:
+                          return r.text
+                  except Exception as e:
+                      print("  proxy err:", e)
+              return None
+
+          print("[1] variant page")
+          html = get(base)
+          if not html:
+              sys.exit("Cannot fetch variant page")
+          m = re.search(r'https://www\.apkmirror\.com/[^\s"\'<>)]*?/download/\?key=[^\s"\'<>)]+', html.replace("&amp;", "&"))
+          if not m:
+              print("DEBUG:", [x for x in re.findall(r'href="([^"]+)"', html) if "download" in x][:10])
+              sys.exit("No /download/?key= link")
+          step1 = m.group(0)
+          print("  ->", step1)
+
+          print("[2] download page, wait 16s, reload")
+          get(step1)
+          time.sleep(16)
+          html = get(step1)
+          if not html:
+              sys.exit("Cannot fetch download page")
+          urls = re.findall(r'https?://[^\s"\'<>)]+', html.replace("&amp;", "&"))
+          cand = [u.rstrip('.,);') for u in urls if ("download.php" in u or "download.d.apkmirror.com" in u or ("apkmirror" in u and u.endswith(".apk"))) and "key=" not in u]
+          print("  candidates:", cand[:8])
+          if not cand:
+              sys.exit("No APK CDN link")
+          step2 = cand[0]
+
+          print("[3] download APK:", step2)
+          with C.get(step2, impersonate="chrome124", timeout=180, stream=True, headers={"Referer": step1}) as r:
+              r.raise_for_status()
+              with open("webview95-x86.apk", "wb") as f:
+                  for ch in r.iter_content(1 << 20):
+                      if ch:
+                          f.write(ch)
+          size = os.path.getsize("webview95-x86.apk")
+          print("  saved bytes:", size)
+          with open("webview95-x86.apk", "rb") as f:
+              magic = f.read(2)
+          if size < 50_000_000 or magic != b"PK":
+              sys.exit("Not a valid APK zip")
+          print("DOWNLOAD OK")
+          PY
+
+      - name: Verify Google certificate
+        run: |
+          python3 -c "
+          import zipfile
+          z = zipfile.ZipFile('webview95-x86.apk')
+          n = [x for x in z.namelist() if x.startswith('META-INF/') and x.endswith(('.RSA','.EC','.DSA'))][0]
+          open('CERT.RSA','wb').write(z.read(n))
+          "
+          openssl pkcs7 -inform DER -in CERT.RSA -print_certs > cert.pem
+          FP=$(openssl x509 -in cert.pem -noout -fingerprint -sha1 | cut -d= -f2)
+          echo "SHA-1: $FP"
+          test "$FP" = "1F:38:7C:B2:5E:00:69:EF:CA:49:0A:DE:28:C0:60:E0:9D:37:DD:45" && echo "SIGNATURE OK" || { echo "SIGNATURE MISMATCH"; exit 1; }
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webview95-x86
+          path: webview95-x86.apk
+          retention-days: 1
