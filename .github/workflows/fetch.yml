@@ -1,0 +1,90 @@
+name: Fetch Android System WebView 95 x86 APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download APK from APKMirror
+        run: |
+          python3 - <<'PY'
+          import re, time, os, sys, requests
+          from urllib.parse import urljoin
+
+          s = requests.Session()
+          s.headers.update({
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+              "Accept-Language": "en-US,en;q=0.9",
+          })
+          base = "https://www.apkmirror.com/apk/google-inc/android-system-webview/android-system-webview-95-0-4638-74-release/android-system-webview-95-0-4638-74-10-android-apk-download/"
+
+          print("[1] Fetch variant page")
+          r = s.get(base, timeout=60)
+          r.raise_for_status()
+          links = re.findall(r'href="([^"]*?/download/\?key=[^"]+)"', r.text)
+          print("    download links found:", len(links))
+          if not links:
+              print("    DEBUG hrefs:", [h for h in re.findall(r'href="([^"]+)"', r.text) if 'download' in h.lower()][:20])
+              sys.exit("No download link on variant page")
+          step1 = urljoin(base, links[0].replace("&amp;", "&"))
+          print("    ->", step1)
+
+          print("[2] Fetch download page, wait 16s, then reload")
+          r = s.get(step1, timeout=60)
+          r.raise_for_status()
+          time.sleep(16)
+          r = s.get(step1, timeout=60)
+          r.raise_for_status()
+          cand = re.findall(r'href="([^"]+)"', r.text)
+          cand = [urljoin(step1, h.replace("&amp;", "&")) for h in cand]
+          cand = [h for h in cand if ("download.php" in h or "download.d.apkmirror.com" in h or (".apk" in h and "apkmirror" in h))]
+          cand = [h for h in cand if "key=" not in h or "download.php" in h]
+          print("    candidates:", len(cand))
+          for c in cand[:10]:
+              print("     ", c)
+          if not cand:
+              sys.exit("No APK link on download page")
+          step2 = cand[0]
+
+          print("[3] Download APK")
+          with s.get(step2, stream=True, timeout=120, headers={"Referer": step1}, allow_redirects=True) as resp:
+              resp.raise_for_status()
+              print("    content-type:", resp.headers.get("Content-Type"), "length:", resp.headers.get("Content-Length"))
+              print("    final url:", resp.url)
+              with open("webview95-x86.apk", "wb") as f:
+                  for chunk in resp.iter_content(1 << 20):
+                      if chunk:
+                          f.write(chunk)
+          size = os.path.getsize("webview95-x86.apk")
+          print("    saved bytes:", size)
+          with open("webview95-x86.apk", "rb") as f:
+              magic = f.read(2)
+          if size < 50_000_000 or magic != b"PK":
+              sys.exit("Not a valid APK zip (too small or bad magic)")
+          print("OK")
+          PY
+
+      - name: Verify Google certificate
+        run: |
+          python3 -c "
+          import zipfile
+          z = zipfile.ZipFile('webview95-x86.apk')
+          names = [n for n in z.namelist() if n.startswith('META-INF/') and n.endswith(('.RSA','.EC','.DSA'))]
+          print('cert entries:', names)
+          assert names, 'No signature found'
+          open('CERT.RSA','wb').write(z.read(names[0]))
+          "
+          openssl pkcs7 -inform DER -in CERT.RSA -print_certs > cert.pem
+          FP=$(openssl x509 -in cert.pem -noout -fingerprint -sha1 | cut -d= -f2)
+          echo "SHA-1: $FP"
+          test "$FP" = "1F:38:7C:B2:5E:00:69:EF:CA:49:0A:DE:28:C0:60:E0:9D:37:DD:45" && echo "SIGNATURE OK" || { echo "SIGNATURE MISMATCH"; exit 1; }
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webview95-x86
+          path: webview95-x86.apk
+          retention-days: 1
