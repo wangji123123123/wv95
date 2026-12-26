@@ -1,0 +1,167 @@
+name: Fetch WebView 95 v6
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install browser-TLS client
+        run: pip install -q curl_cffi
+
+      - name: Download APK
+        run: |
+          python3 - <<'PY'
+          import re, time, os, sys
+          from urllib.parse import urljoin, unquote
+          from curl_cffi import requests as C
+
+          VARIANT = "https://www.apkmirror.com/apk/google-inc/android-system-webview/android-system-webview-95-0-4638-74-release/android-system-webview-95-0-4638-74-10-android-apk-download/"
+          STEP1 = VARIANT + "download/?key=847ddd99298c114946239c45afc3a728aea0a4f2&forcebaseapk=true"
+          BAD = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".css", ".js", ".ico", ".woff", ".woff2")
+
+          def get(url, **kw):
+              try:
+                  r = C.get(url, impersonate="chrome124", timeout=60, **kw)
+                  print("  direct:", r.status_code, len(r.content), flush=True)
+                  if r.status_code == 200 and len(r.content) > 1000:
+                      return r.text
+              except Exception as e:
+                  print("  direct err:", e, flush=True)
+              for fmt in ("html", None):
+                  h = dict(kw.get("headers") or {})
+                  if fmt:
+                      h["X-Return-Format"] = fmt
+                  try:
+                      r = C.get("https://r.jina.ai/" + url, impersonate="chrome124", timeout=90, headers=h)
+                      print("  jina", fmt or "md", r.status_code, len(r.content), flush=True)
+                      if r.status_code == 200 and len(r.content) > 1000:
+                          return r.text
+                  except Exception as e:
+                      print("  jina err:", e, flush=True)
+              return None
+
+          def links(txt, base):
+              txt = txt.replace("&amp;", "&")
+              out = [urljoin(base, h.strip()) for h in re.findall(r'href=["\']([^"\']+)["\']', txt)]
+              out += re.findall(r'https?://[^\s"\'<>)\]]+', txt)
+              res = []
+              for u in out:
+                  u = u.rstrip(".,);")
+                  if any(u.split("?")[0].lower().endswith(e) for e in BAD):
+                      continue
+                  low = u.lower()
+                  if "download.d.apkmirror.com/dl/" in low or "download.php?id=" in low or ("apkmirror" in low and ".apk" in low):
+                      if "forcebaseapk=true" in low:
+                          continue
+                      res.append(u)
+              return list(dict.fromkeys(res))
+
+          def rank(u):
+              low = u.lower()
+              if "download.d.apkmirror.com/dl/" in low: return 0
+              if "download.php?id=" in low: return 1
+              return 2
+
+          print("[1] variant / download key", flush=True)
+          html = get(VARIANT)
+          if html:
+              hits = re.findall(r'https://www\.apkmirror\.com/[^\s"\'<>)\]]*?/download/\?key=[^\s"\'<>)\]]+', html.replace("&amp;", "&"))
+              if hits:
+                  STEP1 = hits[0].rstrip(".,);")
+          print("  step1:", STEP1, flush=True)
+
+          print("[2] download page (wait 18s + reload)", flush=True)
+          get(STEP1)
+          time.sleep(18)
+          html = get(STEP1)
+          if not html:
+              sys.exit("Cannot fetch download page")
+          cand = sorted(links(html, STEP1), key=rank)
+          print("  candidates:", len(cand), flush=True)
+          for c in cand[:12]:
+              print("   ", c[:260], flush=True)
+          if not cand:
+              sys.exit("No APK link on download page")
+
+          def chunks(r, n):
+              return r.iter_content(n) if hasattr(r, "iter_content") else [r.content]
+
+          def try_dl(u):
+              r = C.get(u, impersonate="chrome124", timeout=240, stream=True,
+                        headers={"Referer": STEP1, "Accept": "*/*"})
+              try:
+                  print("  try:", r.status_code, r.headers.get("Content-Type"), r.headers.get("Content-Length"), flush=True)
+                  ct = (r.headers.get("Content-Type") or "").lower()
+                  if r.status_code != 200 or "text/html" in ct:
+                      body = b"".join(chunks(r, 1 << 16))[:200000]
+                      return None, body.decode("utf-8", "ignore")
+                  with open("webview95-x86.apk", "wb") as f:
+                      for ch in chunks(r, 1 << 20):
+                          if ch:
+                              f.write(ch)
+                  return "webview95-x86.apk", None
+              finally:
+                  try:
+                      r.close()
+                  except Exception:
+                      pass
+
+          print("[3] download APK", flush=True)
+          saved = None
+          for c in cand[:10]:
+              try:
+                  path, html2 = try_dl(c)
+              except Exception as e:
+                  print("  err:", e, flush=True)
+                  continue
+              if path:
+                  size = os.path.getsize(path)
+                  magic = open(path, "rb").read(2)
+                  print("  saved:", size, magic, flush=True)
+                  if size >= 50_000_000 and magic == b"PK":
+                      saved = path
+                      break
+                  os.remove(path)
+              elif html2:
+                  for c2 in sorted(links(html2, c), key=rank)[:5]:
+                      try:
+                          path, _ = try_dl(c2)
+                          if path:
+                              size = os.path.getsize(path)
+                              magic = open(path, "rb").read(2)
+                              print("  saved2:", size, magic, flush=True)
+                              if size >= 50_000_000 and magic == b"PK":
+                                  saved = path
+                                  break
+                              os.remove(path)
+                      except Exception:
+                          pass
+                  if saved:
+                      break
+          if not saved:
+              sys.exit("All download candidates failed")
+          print("DOWNLOAD OK", flush=True)
+          PY
+
+      - name: Verify Google certificate
+        run: |
+          python3 -c "
+          import zipfile
+          z = zipfile.ZipFile('webview95-x86.apk')
+          n = [x for x in z.namelist() if x.startswith('META-INF/') and x.endswith(('.RSA','.EC','.DSA'))][0]
+          open('CERT.RSA','wb').write(z.read(n))
+          "
+          openssl pkcs7 -inform DER -in CERT.RSA -print_certs > cert.pem
+          FP=$(openssl x509 -in cert.pem -noout -fingerprint -sha1 | cut -d= -f2)
+          echo "SHA-1: $FP"
+          test "$FP" = "1F:38:7C:B2:5E:00:69:EF:CA:49:0A:DE:28:C0:60:E0:9D:37:DD:45" && echo "SIGNATURE OK" || { echo "SIGNATURE MISMATCH"; exit 1; }
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webview95-x86
+          path: webview95-x86.apk
+          retention-days: 1
